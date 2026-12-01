@@ -108,12 +108,12 @@ analyze_text <- function(raw_text) {
     group_by(sentence_id) %>%
     mutate(
       is_noun = upos %in% c("NOUN", "PROPN"),
-      noun_run_id = cumsum(!is_noun)
+      noun_run_id = cumsum(is_noun & !lag(is_noun, default = FALSE))
     ) %>%
-    group_by(sentence_id, noun_run_id) %>%
+    group_by(sentence_id, noun_run_id, is_noun) %>%
     mutate(
       noun_cluster_len = ifelse(is_noun, n(), 0L),
-      flag_noun_cluster = noun_cluster_len >= 3
+      flag_noun_cluster = is_noun & noun_cluster_len >= 3
     ) %>%
     ungroup()
   
@@ -160,7 +160,7 @@ analyze_text <- function(raw_text) {
   return(list(tokens = df, sent_lengths = sent_lengths, freq_table = freq_table))
 }
 
-# --- 4. HTML Span Builder ---
+# --- 4. HTML Span Builder (Clean Highlights, No Hover Tooltips) ---
 render_highlighted_html <- function(raw_text, df, active_metrics, selected_word = NULL) {
   if (is.null(raw_text) || nchar(raw_text) == 0) return("")
   if (is.null(df)) return(htmlEscape(raw_text))
@@ -184,9 +184,9 @@ render_highlighted_html <- function(raw_text, df, active_metrics, selected_word 
     if ("filler" %in% active_metrics && tok$flag_filler)             classes <- c(classes, "hl-filler")
     if ("nominal" %in% active_metrics && tok$flag_nominal)           classes <- c(classes, "hl-nominal")
     if ("noun_cluster" %in% active_metrics && tok$flag_noun_cluster) classes <- c(classes, "hl-cluster")
+    if ("llm_tell" %in% active_metrics && tok$flag_llm_tell)         classes <- c(classes, "hl-llm")
     if ("long_sent" %in% active_metrics && tok$flag_long_sent)       classes <- c(classes, "hl-long")
     if ("short_sent" %in% active_metrics && tok$flag_short_sent)     classes <- c(classes, "hl-short")
-    if ("llm_tell" %in% active_metrics && tok$flag_llm_tell)         classes <- c(classes, "hl-llm")
     
     if (!is.null(selected_word) &&
         tolower(tok$lemma) == selected_word$Lemma &&
@@ -228,12 +228,10 @@ sample_text <- paste0(
 )
 
 editor_js <- HTML("
-  // Extract plain text preserving exact newlines from contenteditable div
   function getEditorPlainText(el) {
     return el.innerText.replace(/\\r\\n/g, '\\n');
   }
 
-  // Save character offset of cursor inside contenteditable element
   function saveCaretOffset(el) {
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0) return null;
@@ -245,7 +243,6 @@ editor_js <- HTML("
     return preRange.toString().length;
   }
 
-  // Restore cursor to saved character offset after HTML highlight update
   function restoreCaretOffset(el, offset) {
     if (offset === null || offset === undefined) return;
     const sel = window.getSelection();
@@ -282,15 +279,12 @@ editor_js <- HTML("
     const editor = document.getElementById('unified_editor');
     if (!editor) return;
 
-    // Initialize Shiny input value with initial sample text
     Shiny.setInputValue('editor_text', getEditorPlainText(editor));
 
-    // Sync plain text to Shiny whenever user types or pastes
     editor.addEventListener('input', function() {
       Shiny.setInputValue('editor_text', getEditorPlainText(editor));
     });
 
-    // Force plain-text paste so external formatting doesn't pollute the editor
     editor.addEventListener('paste', function(e) {
       e.preventDefault();
       const text = (e.clipboardData || window.clipboardData).getData('text/plain');
@@ -298,13 +292,10 @@ editor_js <- HTML("
     });
   });
 
-  // Receive updated highlight HTML from R without losing cursor position
   Shiny.addCustomMessageHandler('updateEditorHTML', function(msg) {
     const editor = document.getElementById('unified_editor');
     if (!editor) return;
 
-    // Only update DOM if the underlying plain text still matches what R analyzed
-    // (prevents overwriting characters typed during the UDPipe round-trip)
     const currentText = getEditorPlainText(editor);
     if (msg.force || currentText === msg.raw_text) {
       const hadFocus = (document.activeElement === editor);
@@ -315,24 +306,62 @@ editor_js <- HTML("
       }
     }
   });
+
+  Shiny.addCustomMessageHandler('copyEditorText', function(msg) {
+    const editor = document.getElementById('unified_editor');
+    if (!editor) return;
+    const text = getEditorPlainText(editor);
+
+    function showCopiedFeedback() {
+      const btn = document.getElementById('copy_btn');
+      if (!btn) return;
+      const origHTML = btn.innerHTML;
+      btn.innerHTML = 'Copied!';
+      btn.classList.remove('btn-outline-primary');
+      btn.classList.add('btn-success');
+      setTimeout(function() {
+        btn.innerHTML = origHTML;
+        btn.classList.remove('btn-success');
+        btn.classList.add('btn-outline-primary');
+      }, 1600);
+    }
+
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(showCopiedFeedback);
+    } else {
+      const tmp = document.createElement('textarea');
+      tmp.value = text;
+      document.body.appendChild(tmp);
+      tmp.select();
+      document.execCommand('copy');
+      document.body.removeChild(tmp);
+      showCopiedFeedback();
+    }
+  });
 ")
 
-ui <- page_sidebar(
+ui <- page_navbar(
   title = "Expresso R",
   theme = bs_theme(version = 5, bootswatch = "flatly"),
+  fillable = TRUE,
   
   tags$head(
     tags$style(HTML("
+      .col-panel-scroll {
+        max-height: calc(100vh - 95px);
+        overflow-y: auto;
+      }
       .unified-editor {
         font-family: 'Georgia', serif;
-        font-size: 1.08rem;
-        line-height: 1.95;
+        font-size: 1.06rem;
+        line-height: 1.9;
         background: #ffffff;
-        padding: 1.35rem 1.5rem;
+        padding: 1.25rem 1.4rem;
         border: 1px solid #ced4da;
         border-radius: 0.375rem;
-        min-height: 360px;
-        max-height: 520px;
+        height: 100%;
+        min-height: 560px;
+        max-height: calc(100vh - 165px);
         overflow-y: auto;
         white-space: pre-wrap;
         word-wrap: break-word;
@@ -365,57 +394,105 @@ ui <- page_sidebar(
       }
       .metric-badge { float: right; font-weight: bold; }
       .status-pill  { font-size: 0.78rem; color: #6c757d; }
+      .rhythm-bar-wrap {
+        /* Compact styling for Top Repeated Content Words table */
+      #word_freq_table table.dataTable {
+        font-size: 0.82rem;
+      }
+      #word_freq_table table.dataTable thead th,
+      #word_freq_table table.dataTable tbody td {
+        padding: 4px 8px;
+      }
+      #word_freq_table .dataTables_paginate {
+        font-size: 0.78rem;
+        padding-top: 4px;
+      }
     ")),
     tags$script(editor_js)
   ),
   
-  sidebar = sidebar(
-    width = 330,
-    title = "Style Metrics",
-    div(class = "d-flex justify-content-between align-items-center mb-2",
-        span(class = "text-muted small", "Toggle inline highlights:"),
-        checkboxInput("live_mode", "Live Auto-Update", value = TRUE)
-    ),
-    uiOutput("metric_controls"),
-    hr(),
-    uiOutput("summary_stats")
-  ),
+  nav_spacer(),
+  nav_item(actionButton("about_btn", "About", class = "btn-outline-light btn-sm")),
   
-  # Single Unified Editable + Highlighted Window
-  card(
-    card_header(
-      class = "d-flex justify-content-between align-items-center",
-      span("Live Style Editor", span(class = "text-muted small ms-2", "(Edit directly inside the highlighted text)")),
-      div(
-        span(class = "status-pill me-3", textOutput("status_text", inline = TRUE)),
-        actionButton("clear_btn", "Clear", class = "btn-outline-secondary btn-sm me-1"),
-        actionButton("analyze_btn", "Refresh Highlights", class = "btn-primary btn-sm")
-      )
-    ),
-    tags$div(
-      id = "unified_editor",
-      class = "unified-editor",
-      contenteditable = "true",
-      spellcheck = "true",
-      `data-placeholder` = "Start typing or paste your draft here...",
-      sample_text
-    )
-  ),
-  
-  # Bottom Section: Sentence Rhythm Chart & Clickable Word Frequency Table
-  layout_columns(
-    col_widths = c(6, 6),
-    card(
-      card_header("Sentence Length Rhythm (Words per Sentence)"),
-      plotOutput("sent_length_plot", height = "250px")
-    ),
-    card(
-      card_header(
-        class = "d-flex justify-content-between align-items-center",
-        "Top Repeated Content Words (Click to Spotlight)",
-        actionButton("clear_word_sel", "Clear Selection", class = "btn-outline-secondary btn-sm")
+  nav_panel(
+    title = "Editor",
+    
+    # Three-Column Grid: Left Controls (3) | Middle Editor (5) | Right Analytics (4)
+    layout_columns(
+      col_widths = c(3, 5, 4),
+      fill = TRUE,
+      
+      # COLUMN 1: Scrollable Style Metrics, Document Overview & Export
+      card(
+        class = "col-panel-scroll",
+        card_header(
+          class = "d-flex justify-content-between align-items-center",
+          tags$strong("Style Metrics"),
+          checkboxInput("live_mode", "Live", value = TRUE, width = "auto")
+        ),
+        card_body(
+          p(class = "text-muted small mb-2", "Toggle inline highlights:"),
+          uiOutput("metric_controls"),
+          hr(),
+          uiOutput("summary_stats"),
+          hr(),
+          downloadButton("download_report", "Export Metrics Report (.md)", class = "btn-outline-secondary btn-sm w-100")
+        )
       ),
-      DTOutput("word_freq_table")
+      
+      # COLUMN 2: Flexible Middle Live Style Editor
+      card(
+        class = "col-panel-scroll",
+        card_header(
+          class = "d-flex justify-content-between align-items-center flex-wrap gap-2",
+          tags$strong("Live Style Editor"),
+          div(
+            class = "d-flex align-items-center",
+            span(class = "status-pill me-2", textOutput("status_text", inline = TRUE)),
+            actionButton("copy_btn", "Copy", class = "btn-outline-primary btn-sm me-1"),
+            actionButton("clear_btn", "Clear", class = "btn-outline-secondary btn-sm me-1"),
+            actionButton("analyze_btn", "Refresh", class = "btn-primary btn-sm")
+          )
+        ),
+        card_body(
+          tags$div(
+            id = "unified_editor",
+            class = "unified-editor",
+            contenteditable = "true",
+            spellcheck = "true",
+            `data-placeholder` = "Start typing or paste your draft here...",
+            sample_text
+          )
+        )
+      ),
+      
+      # COLUMN 3: Stacked Sentence Length Rhythm & Top Repeated Content Words
+      div(
+        class = "d-flex flex-column gap-3 col-panel-scroll",
+        card(
+          card_header(
+            class = "d-flex justify-content-between align-items-center",
+            tags$strong("Sentence Rhythm"),
+            uiOutput("rhythm_range_badge", inline = TRUE)
+          ),
+          card_body(
+            class = "py-2",
+            uiOutput("rhythm_summary_bar"),
+            plotOutput("sent_length_plot", height = "210px")
+          )
+        ),
+        card(
+          card_header(
+            class = "d-flex justify-content-between align-items-center",
+            tags$strong("Top Repeated Content Words"),
+            actionButton("clear_word_sel", "Clear", class = "btn-outline-secondary btn-sm")
+          ),
+          card_body(
+            class = "py-2",
+            DTOutput("word_freq_table")
+          )
+        )
+      )
     )
   )
 )
@@ -423,12 +500,50 @@ ui <- page_sidebar(
 # --- 6. Server Logic ---
 server <- function(input, output, session) {
   
-  # Debounced reactive for live typing (triggers 850ms after typing stops)
+  # About Modal Dialog
+  observeEvent(input$about_btn, {
+    showModal(modalDialog(
+      title = "About Expresso R",
+      easyClose = TRUE,
+      footer = modalButton("Close"),
+      p(
+        "Expresso R was created by ",
+        tags$strong("Hannah Owens"),
+        " (",
+        tags$a(
+          href = "https://github.com/hannahlowens/Expresso2",
+          target = "_blank",
+          rel = "noopener noreferrer",
+          "github.com/hannahlowens/Expresso2"
+        ),
+        ") as a standalone R Shiny adaptation of ",
+        tags$a(
+          href = "https://github.com/mikpanko/expresso",
+          target = "_blank",
+          rel = "noopener noreferrer",
+          "Expresso (mikpanko/expresso)"
+        ),
+        ", an open-source writing style analyzer originally created by Mikhail Panko to help writers spot passive voice, weak verbs, filler words, and pacing issues."
+      ),
+      p(
+        "This modern R implementation replaces legacy Python NLTK taggers with Universal Dependencies parsing via ",
+        tags$code("udpipe"),
+        ", adding inline live editing, lemmatized word spotlighting, and LLM-pattern detection."
+      ),
+      hr(),
+      p(
+        class = "small text-muted mb-0",
+        "Developed by Hannah Owens in collaboration with Google Gemini (2026)."
+      )
+    ))
+  })
+  
+  # Debounced reactive for live typing
   debounced_text <- reactive({
     input$editor_text
   }) %>% debounce(850)
   
-  # Active text source (live debounced vs. manual refresh button)
+  # Active text source
   analysis_trigger <- reactive({
     if (isTRUE(input$live_mode)) {
       debounced_text()
@@ -436,6 +551,11 @@ server <- function(input, output, session) {
       input$analyze_btn
       isolate(input$editor_text)
     }
+  })
+  
+  # Copy plain text to clipboard
+  observeEvent(input$copy_btn, {
+    session$sendCustomMessage("copyEditorText", list())
   })
   
   # Clear button handler
@@ -452,10 +572,10 @@ server <- function(input, output, session) {
   
   output$status_text <- renderText({
     res <- analysis_data()
-    if (is.null(res)) "Ready" else "Highlights synced"
+    if (is.null(res)) "Ready" else "Synced"
   })
   
-  # Deselect row in DataTable when "Clear Selection" is clicked
+  # Deselect row in DataTable
   observeEvent(input$clear_word_sel, {
     proxy <- dataTableProxy("word_freq_table")
     selectRows(proxy, NULL)
@@ -470,13 +590,12 @@ server <- function(input, output, session) {
     res$freq_table[sel_idx, c("Lemma", "Part of Speech")]
   })
   
-  # Push updated highlight spans into the single unified editor
+  # Push updated highlight spans into the unified editor
   observe({
     res <- analysis_data()
     raw_txt <- isolate(analysis_trigger())
     if (is.null(raw_txt)) return()
     
-    # Provide default active metrics on initial load before checkboxGroupInput initializes
     active <- input$active_metrics
     if (is.null(active)) {
       active <- c("passive", "weak_verb", "filler", "nominal", "noun_cluster", "llm_tell")
@@ -562,7 +681,50 @@ server <- function(input, output, session) {
     )
   })
   
-  # Sentence Length Bar Chart
+  # Compact Range Badge in Rhythm Card Header
+  output$rhythm_range_badge <- renderUI({
+    res <- analysis_data()
+    if (is.null(res) || nrow(res$sent_lengths) == 0) return(NULL)
+    wc <- res$sent_lengths$word_count
+    span(
+      class = "badge bg-light text-dark border fw-normal",
+      sprintf("%d–%d words", min(wc), max(wc))
+    )
+  })
+  
+  # Proportional Pacing Bar + Compact Counts (Readable at any width)
+  output$rhythm_summary_bar <- renderUI({
+    res <- analysis_data()
+    if (is.null(res) || nrow(res$sent_lengths) == 0) return(NULL)
+    
+    wc <- res$sent_lengths$word_count
+    n_tot   <- length(wc)
+    n_short <- sum(wc < 6)
+    n_bal   <- sum(wc >= 6 & wc <= 25)
+    n_long  <- sum(wc > 25)
+    
+    pct_short <- round((n_short / n_tot) * 100, 1)
+    pct_bal   <- round((n_bal / n_tot) * 100, 1)
+    pct_long  <- max(0, 100 - pct_short - pct_bal)
+    
+    tagList(
+      div(
+        class = "rhythm-bar-wrap mb-2",
+        div(style = sprintf("width: %s%%; background: #1abc9c;", pct_short)),
+        div(style = sprintf("width: %s%%; background: #3498db;", pct_bal)),
+        div(style = sprintf("width: %s%%; background: #95a5a6;", pct_long))
+      ),
+      div(
+        class = "d-flex justify-content-between small text-muted mb-2",
+        span(HTML(sprintf("<span style='color:#16a085;'>&#9679;</span> Short (&lt;6w): <strong>%d</strong>", n_short))),
+        span(HTML(sprintf("<span style='color:#2980b9;'>&#9679;</span> Balanced: <strong>%d</strong>", n_bal))),
+        span(HTML(sprintf("<span style='color:#7f8c8d;'>&#9679;</span> Long (&gt;25w): <strong>%d</strong>", n_long)))
+      )
+    )
+  })
+  
+  # Clean Continuous Sparkline-Style Pacing Chart (No Crowded X-Axis Labels)
+  # Clean Continuous Sparkline-Style Pacing Chart
   output$sent_length_plot <- renderPlot({
     res <- analysis_data()
     req(res, nrow(res$sent_lengths) > 0)
@@ -570,27 +732,132 @@ server <- function(input, output, session) {
     plot_df <- res$sent_lengths %>%
       mutate(
         Category = case_when(
-          word_count > 25 ~ "Long (>25w)",
-          word_count < 6  ~ "Short (<6w)",
+          word_count > 25 ~ "Long",
+          word_count < 6  ~ "Short",
           TRUE            ~ "Balanced"
         )
       )
     
-    ggplot(plot_df, aes(x = factor(sentence_id), y = word_count, fill = Category)) +
-      geom_col(width = 0.65) +
-      geom_hline(yintercept = 25, linetype = "dashed", color = "#e74c3c", alpha = 0.6) +
-      scale_fill_manual(values = c(
-        "Long (>25w)" = "#95a5a6",
-        "Short (<6w)" = "#1abc9c",
-        "Balanced"    = "#3498db"
+    ggplot(plot_df, aes(x = sentence_id, y = word_count)) +
+      geom_hline(yintercept = 25, linetype = "dashed", color = "#e74c3c", alpha = 0.5, linewidth = 0.5) +
+      geom_line(color = "#bdc3c7", linewidth = 0.75) +
+      geom_point(aes(color = Category), size = 2.8) +
+      scale_color_manual(values = c(
+        "Long"     = "#7f8c8d",
+        "Short"    = "#1abc9c",
+        "Balanced" = "#3498db"
       )) +
-      labs(x = "Sentence #", y = "Word Count", fill = NULL) +
-      theme_minimal(base_size = 13) +
+      scale_x_continuous(breaks = scales::pretty_breaks(n = 4)) +
+      scale_y_continuous(
+        breaks = scales::pretty_breaks(n = 4),
+        limits = c(0, NA),
+        expand = expansion(mult = c(0.05, 0.15))
+      ) +
+      labs(x = "Sentence #", y = "Words") +
+      theme_minimal(base_size = 11.5) +
       theme(
-        legend.position = "top",
-        panel.grid.major.x = element_blank()
+        legend.position = "none",
+        panel.grid.minor = element_blank(),
+        panel.grid.major.x = element_blank(),
+        axis.title.y = element_text(margin = margin(r = 6)),
+        axis.title.x = element_text(margin = margin(t = 4), size = 10, color = "#6c757d"),
+        plot.margin = margin(6, 10, 4, 8)
       )
+  }, res = 96)
+  
+  # Repeated Words DataTable (Compact)
+  output$word_freq_table <- renderDT({
+    res <- analysis_data()
+    req(res)
+    
+    datatable(
+      res$freq_table,
+      rownames = FALSE,
+      selection = "single",
+      class = "compact stripe hover",
+      options = list(
+        pageLength = 4,
+        dom = "tp",
+        ordering = TRUE
+      )
+    )
   })
+  
+  # Export Metrics Report (.md)
+  output$download_report <- downloadHandler(
+    filename = function() {
+      paste0("expresso-r-report-", format(Sys.time(), "%Y-%m-%d"), ".md")
+    },
+    content = function(file) {
+      res <- analysis_data()
+      raw_txt <- isolate(analysis_trigger())
+      
+      if (is.null(res) || is.null(raw_txt)) {
+        writeLines("# Expresso R Style Report\n\nNo text analyzed.", file)
+        return()
+      }
+      
+      df <- res$tokens
+      total_words       <- sum(df$is_word, na.rm = TRUE)
+      chars_with_spaces <- nchar(raw_txt)
+      chars_no_spaces   <- nchar(gsub("\\s+", "", raw_txt))
+      total_sents       <- nrow(res$sent_lengths)
+      avg_len           <- ifelse(total_sents > 0, round(total_words / total_sents, 1), 0)
+      unique_lemmas     <- df %>% filter(is_word) %>% pull(lemma) %>% tolower() %>% n_distinct()
+      lex_div           <- ifelse(total_words > 0, round((unique_lemmas / total_words) * 100, 1), 0)
+      
+      n_passive <- sum(df$flag_passive, na.rm = TRUE)
+      n_weak    <- sum(df$flag_weak_verb, na.rm = TRUE)
+      n_filler  <- sum(df$flag_filler, na.rm = TRUE)
+      n_nominal <- sum(df$flag_nominal, na.rm = TRUE)
+      n_cluster <- df %>% filter(flag_noun_cluster) %>% distinct(sentence_id, noun_run_id) %>% nrow()
+      n_llm_w   <- sum(df$flag_llm_word, na.rm = TRUE)
+      n_llm_p   <- sum(df$flag_llm_punct, na.rm = TRUE)
+      n_long    <- sum(res$sent_lengths$word_count > 25, na.rm = TRUE)
+      n_short   <- sum(res$sent_lengths$word_count < 6, na.rm = TRUE)
+      
+      top_words <- head(res$freq_table, 10)
+      top_words_lines <- if (nrow(top_words) > 0) {
+        sprintf("- **%s** (%s): %d", top_words$Lemma, top_words$`Part of Speech`, top_words$Count)
+      } else {
+        "- None"
+      }
+      
+      report_lines <- c(
+        "# Expresso R Style Report",
+        sprintf("*Generated on %s*", format(Sys.time(), "%Y-%m-%d %H:%M")),
+        "",
+        "## Document Overview",
+        sprintf("- **Words:** %d", total_words),
+        sprintf("- **Characters (with spaces):** %d", chars_with_spaces),
+        sprintf("- **Characters (no spaces):** %d", chars_no_spaces),
+        sprintf("- **Sentences:** %d", total_sents),
+        sprintf("- **Average Sentence Length:** %s words", avg_len),
+        sprintf("- **Lexical Diversity:** %s%%", lex_div),
+        "",
+        "## Style Metrics Breakdown",
+        sprintf("- **Passive Voice:** %d", n_passive),
+        sprintf("- **Weak Verbs:** %d", n_weak),
+        sprintf("- **Fillers & -ly Adverbs:** %d", n_filler),
+        sprintf("- **Nominalizations:** %d", n_nominal),
+        sprintf("- **Clustered Nouns (3+):** %d", n_cluster),
+        sprintf("- **LLM Vocabulary/Phrase Tells:** %d", n_llm_w),
+        sprintf("- **LLM Dash Punctuation (-- / —):** %d", n_llm_p),
+        sprintf("- **Long Sentences (>25 words):** %d", n_long),
+        sprintf("- **Short Sentences (<6 words):** %d", n_short),
+        "",
+        "## Top Repeated Content Words",
+        top_words_lines,
+        "",
+        "## Analyzed Text",
+        "```text",
+        raw_txt,
+        "```"
+      )
+      
+      writeLines(report_lines, file)
+    }
+  )
   
   # Repeated Words DataTable
   output$word_freq_table <- renderDT({
